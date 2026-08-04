@@ -1,0 +1,20 @@
+/node_modules
+/.next
+/out
+/build
+*.tsbuildinfo
+next-env.d.ts
+.DS_Store
+*.log
+.env*.local
+/coverage
+
+# transient transcode scratch (downloads + rendition outputs) — also lives under the OS temp dir
+/.encodr-runs
+# cached Whisper model files (downloaded on first transcript run)
+/.models
+
+.agents
+.claude
+skills-lock.json
+pnpm-lock.yaml
