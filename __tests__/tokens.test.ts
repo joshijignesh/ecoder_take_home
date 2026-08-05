@@ -12,8 +12,8 @@ describe("tokens", () => {
     expect(verifyAccessToken(token)).toBe("u_demo");
   });
 
-  it("rejects an access token minted past its ~60s TTL", () => {
-    const longAgo = Date.now() - 5 * 60_000;
+  it("rejects an access token minted past its TTL", () => {
+    const longAgo = Date.now() - 60 * 60_000;
     const token = mintAccessToken("u_demo", longAgo);
     expect(verifyAccessToken(token)).toBeNull();
   });

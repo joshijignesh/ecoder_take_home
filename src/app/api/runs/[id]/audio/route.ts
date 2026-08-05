@@ -11,7 +11,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
   return withAuth(req, async () => {
     if (!getRunRecord(id)) return error(404, "Run not found");
     try {
-      return json(await generateAudio(id));
+      // req.signal so an abandoned request stops ffmpeg instead of encoding for nobody.
+      return json(await generateAudio(id, req.signal));
     } catch (e) {
       if (e instanceof EncodeError) return error(409, e.message);
       throw e;

@@ -20,6 +20,12 @@ const execFileAsync = promisify(execFile);
 /** Hard cap on how much source media we'll pull down, so a bad URL can't fill the disk. */
 export const MAX_SOURCE_BYTES = 500 * 1024 * 1024; // 500 MB
 
+/** Minimum bytes between download-progress callbacks (see `downloadSource`). */
+const PROGRESS_REPORT_BYTES = 1024 * 1024; // 1 MB
+
+/** Sample rate Whisper expects; also the unit for pre-sizing the PCM buffer. */
+const PCM_SAMPLE_RATE = 16_000;
+
 /**
  * A failure with a message that's safe to surface to the user verbatim (as `EncodeRun.error`).
  * Anything thrown that *isn't* an EncodeError is treated as an unexpected internal error.
@@ -64,6 +70,7 @@ export async function downloadSource(
   }
 
   let received = 0;
+  let lastReported = 0;
   const source = Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0]);
   source.on("data", (chunk: Buffer) => {
     received += chunk.length;
@@ -71,7 +78,12 @@ export async function downloadSource(
       source.destroy(new EncodeError(`Download failed: source exceeded the ${mib(MAX_SOURCE_BYTES)} MB limit.`));
       return;
     }
-    onProgress?.(received, total);
+    // Throttled: a 500 MB body arrives in ~8k chunks, but the progress bar only moves in whole
+    // percent. Reporting every chunk is thousands of wasted `setProgress` calls per download.
+    if (received - lastReported >= PROGRESS_REPORT_BYTES) {
+      lastReported = received;
+      onProgress?.(received, total);
+    }
   });
 
   await pipeline(source, createWriteStream(destPath));
@@ -244,16 +256,53 @@ export function extractAudio(opts: {
  * single Float32Array. (Whisper models are trained on 16 kHz mono; in Node there's no Web Audio API
  * to do this decode, so we lean on ffmpeg.)
  */
-export function decodeToPcm16kMono(input: string, signal?: AbortSignal): Promise<Float32Array> {
+export function decodeToPcm16kMono(
+  input: string,
+  durationSec: number,
+  signal?: AbortSignal,
+): Promise<Float32Array> {
   return new Promise<Float32Array>((resolve, reject) => {
     const proc = spawn(
       FFMPEG!,
-      ["-hide_banner", "-nostdin", "-i", input, "-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1"],
+      ["-hide_banner", "-nostdin", "-i", input, "-ar", String(PCM_SAMPLE_RATE), "-ac", "1", "-f", "f32le", "pipe:1"],
       { signal },
     );
-    const chunks: Buffer[] = [];
+
+    // Pre-size the output from the probed duration (with slack for container rounding) and fill it
+    // as chunks arrive. The naive version — collect chunks, `Buffer.concat`, then `.slice()` to
+    // realign — holds three copies of the PCM at once, which is ~690 MB for an hour of audio
+    // (16 kHz x 4 bytes = 230 MB/hour). This holds one.
+    let samples = new Float32Array(Math.ceil((Math.max(0, durationSec) + 2) * PCM_SAMPLE_RATE));
+    let count = 0;
+    // f32le samples are 4 bytes, but chunk boundaries don't respect that — hold the remainder over.
+    let carry: Buffer | null = null;
     let stderrTail = "";
-    proc.stdout.on("data", (c: Buffer) => chunks.push(c));
+
+    const append = (view: Float32Array) => {
+      if (count + view.length > samples.length) {
+        const grown = new Float32Array(Math.max(samples.length * 2, count + view.length));
+        grown.set(samples.subarray(0, count));
+        samples = grown;
+      }
+      samples.set(view, count);
+      count += view.length;
+    };
+
+    proc.stdout.on("data", (chunk: Buffer) => {
+      const buf = carry ? Buffer.concat([carry, chunk]) : chunk;
+      const usable = buf.length - (buf.length % 4);
+      carry = usable < buf.length ? Buffer.from(buf.subarray(usable)) : null;
+      if (usable === 0) return;
+
+      if ((buf.byteOffset & 3) === 0) {
+        // Already 4-byte aligned — read it as Float32 in place, no per-sample work.
+        append(new Float32Array(buf.buffer, buf.byteOffset, usable / 4));
+      } else {
+        const view = new Float32Array(usable / 4);
+        for (let i = 0; i < view.length; i++) view[i] = buf.readFloatLE(i * 4);
+        append(view);
+      }
+    });
     proc.stderr.on("data", (c: Buffer) => (stderrTail = (stderrTail + c.toString()).slice(-4000)));
     proc.on("error", (err) => {
       reject(new EncodeError(signal?.aborted ? "Audio decode cancelled." : `Audio decode failed: ${err.message}`));
@@ -262,11 +311,9 @@ export function decodeToPcm16kMono(input: string, signal?: AbortSignal): Promise
       if (code !== 0) {
         return reject(new EncodeError(signal?.aborted ? "Audio decode cancelled." : `Audio decode failed: ${lastMeaningfulLine(stderrTail)}`));
       }
-      const buf = Buffer.concat(chunks);
-      if (buf.length === 0) return reject(new EncodeError("Audio decode failed: source has no decodable audio."));
-      // Copy into a fresh, 4-byte-aligned ArrayBuffer before viewing it as Float32.
-      const aligned = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-      resolve(new Float32Array(aligned));
+      if (count === 0) return reject(new EncodeError("Audio decode failed: source has no decodable audio."));
+      // subarray is a view, not a copy — the trailing slack costs nothing to leave in place.
+      resolve(count === samples.length ? samples : samples.subarray(0, count));
     });
   });
 }

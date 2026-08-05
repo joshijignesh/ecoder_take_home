@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { AudioLines, CircleCheck, Clock, Download, FileText, Loader2, TriangleAlert } from "lucide-react";
 import type { AudioArtifact, EncodeResult, TranscriptArtifact } from "@/types";
 import { downloadFile } from "@/services/api";
@@ -17,17 +17,22 @@ export function RunResults({ runId, result }: { runId: string; result: EncodeRes
   const [downloading, setDownloading] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
-  async function handleDownload(key: string, url: string, filename: string) {
-    setDownloadError(null);
-    setDownloading(key);
-    try {
-      await downloadFile(url, filename);
-    } catch {
-      setDownloadError(`Couldn't download ${filename}. Please try again.`);
-    } finally {
-      setDownloading(null);
-    }
-  }
+  const handleDownload = useCallback(
+    async (label: string) => {
+      setDownloadError(null);
+      setDownloading(label);
+      try {
+        // Resolves as soon as the browser takes over the transfer — it streams the file to disk
+        // itself, so this doesn't stay pending for the length of the download.
+        await downloadFile(runId, label);
+      } catch {
+        setDownloadError(`Couldn't start the ${label} download. Please try again.`);
+      } finally {
+        setDownloading(null);
+      }
+    },
+    [runId],
+  );
 
   async function extractAudio() {
     setActionError(null);
@@ -52,18 +57,6 @@ export function RunResults({ runId, result }: { runId: string; result: EncodeRes
       setBusy(null);
     }
   }
-
-  const DownloadButton = ({ id, url, filename }: { id: string; url: string; filename: string }) => (
-    <button
-      type="button"
-      onClick={() => handleDownload(id, url, filename)}
-      disabled={downloading !== null}
-      className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-muted-strong transition-colors hover:bg-surface-muted hover:text-foreground disabled:opacity-50 [&>svg]:size-3.5"
-    >
-      {downloading === id ? <Loader2 className="animate-spin" aria-hidden /> : <Download aria-hidden />}
-      {downloading === id ? "Downloading…" : "Download"}
-    </button>
-  );
 
   return (
     <div className="overflow-hidden rounded-xl border border-success-border bg-surface shadow-sm">
@@ -106,7 +99,11 @@ export function RunResults({ runId, result }: { runId: string; result: EncodeRes
                   {formatFileSize(rendition.sizeBytes)}
                 </td>
                 <td className="px-5 py-3 text-right">
-                  <DownloadButton id={rendition.label} url={rendition.downloadUrl} filename={`${rendition.label}.mp4`} />
+                  <DownloadButton
+                    label={rendition.label}
+                    pending={downloading === rendition.label}
+                    onDownload={handleDownload}
+                  />
                 </td>
               </tr>
             ))}
@@ -128,7 +125,7 @@ export function RunResults({ runId, result }: { runId: string; result: EncodeRes
         {!result.hasAudio ? (
           <span className="text-xs text-muted">No audio track in source</span>
         ) : audio ? (
-          <DownloadButton id="audio" url={audio.downloadUrl} filename="audio.mp3" />
+          <DownloadButton label="audio" pending={downloading === "audio"} onDownload={handleDownload} />
         ) : (
           <ActionButton onClick={extractAudio} busy={busy === "audio"} disabled={busy !== null} label="Extract MP3" />
         )}
@@ -147,7 +144,11 @@ export function RunResults({ runId, result }: { runId: string; result: EncodeRes
           {!result.hasAudio ? (
             <span className="text-xs text-muted">No audio track in source</span>
           ) : transcript ? (
-            <DownloadButton id="transcript" url={transcript.downloadUrl} filename="transcript.txt" />
+            <DownloadButton
+              label="transcript"
+              pending={downloading === "transcript"}
+              onDownload={handleDownload}
+            />
           ) : (
             <ActionButton
               onClick={makeTranscript}
@@ -187,6 +188,31 @@ export function RunResults({ runId, result }: { runId: string; result: EncodeRes
         </div>
       ) : null}
     </div>
+  );
+}
+
+// Declared at module scope, not inside RunResults. A component defined in the render body is a new
+// component *type* on every render, so React unmounts and remounts the whole button subtree on each
+// state change instead of updating it — losing focus and DOM state along the way.
+function DownloadButton({
+  label,
+  pending,
+  onDownload,
+}: {
+  label: string;
+  pending: boolean;
+  onDownload: (label: string) => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => onDownload(label)}
+      disabled={pending}
+      className="inline-flex items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs font-medium text-muted-strong transition-colors hover:bg-surface-muted hover:text-foreground disabled:opacity-50 [&>svg]:size-3.5"
+    >
+      {pending ? <Loader2 className="animate-spin" aria-hidden /> : <Download aria-hidden />}
+      {pending ? "Starting…" : "Download"}
+    </button>
   );
 }
 

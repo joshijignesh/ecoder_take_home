@@ -1,9 +1,13 @@
 "use client";
 
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { api } from "@/services/api";
 import { endpoints } from "@/services/endpoints";
 import type { AudioArtifact, EncodeRun, TranscriptArtifact } from "@/types";
+
+export const runKeys = {
+  detail: (id: string) => ["runs", id] as const,
+};
 
 export function useStartRun() {
   return useMutation({
@@ -11,9 +15,21 @@ export function useStartRun() {
   });
 }
 
-/** Imperative one-shot fetch of a run's current state — used once the stream reports COMPLETED. */
-export function fetchRun(runId: string) {
-  return api.get<EncodeRun>(endpoints.run(runId));
+/**
+ * The run's full record (its `result`/`error`), fetched once it reaches a terminal stage — the SSE
+ * RunEvent only carries stage/progress/message, not the rendition table.
+ *
+ * Deliberately a query rather than an effect calling `fetchRun`: completion arrives twice, once from
+ * the stream and once from the job refetch it triggers, and a hand-rolled effect fires a request for
+ * each. Keyed on the run id, React Query collapses them into a single fetch.
+ */
+export function useRun(runId: string | null, enabled: boolean) {
+  return useQuery({
+    queryKey: runKeys.detail(runId ?? ""),
+    queryFn: ({ signal }) => api.get<EncodeRun>(endpoints.run(runId as string), signal),
+    enabled: Boolean(runId) && enabled,
+    staleTime: Infinity, // a terminal run is immutable
+  });
 }
 
 /** On-demand MP3 extraction for a completed run. */
