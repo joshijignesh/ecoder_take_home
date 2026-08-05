@@ -12,6 +12,12 @@ export type RunStreamStatus = "idle" | "connecting" | "running" | "completed" | 
 // A discriminated-by-status shape rather than independent booleans — a "failed" state can never
 // carry a stale progress bar, a "completed" state never carries an error, etc.
 export interface RunStreamState {
+  /**
+   * The run this state describes. State lags a change of `runId` by one render (the reset happens in
+   * an effect), so consumers deciding "is this run finished?" must check that the state they're
+   * reading actually belongs to the run they're asking about.
+   */
+  runId: string | null;
   status: RunStreamStatus;
   stage: Stage | null;
   progressPct: number;
@@ -20,6 +26,7 @@ export interface RunStreamState {
 }
 
 const initialState: RunStreamState = {
+  runId: null,
   status: "idle",
   stage: null,
   progressPct: 0,
@@ -28,14 +35,14 @@ const initialState: RunStreamState = {
 };
 
 type Action =
-  | { type: "connecting" }
+  | { type: "connecting"; runId: string }
   | { type: "event"; event: RunEvent }
   | { type: "error"; message: string };
 
 function reducer(state: RunStreamState, action: Action): RunStreamState {
   switch (action.type) {
     case "connecting":
-      return { ...initialState, status: "connecting" };
+      return { ...initialState, runId: action.runId, status: "connecting" };
     case "event": {
       const { stage, progressPct, message, error } = action.event;
       const status: RunStreamStatus =
@@ -45,11 +52,25 @@ function reducer(state: RunStreamState, action: Action): RunStreamState {
       // when the message actually changes, yielding one log line per stage transition. The live
       // progress bar still advances via progressPct between ticks.
       const isNewLine = message !== state.log[state.log.length - 1];
+      const nextError = error ?? null;
+      // Bail out with the *same* state object when the tick carried nothing new. Returning a fresh
+      // object every 500ms re-renders the whole detail page twice a second for the entire encode,
+      // even while a long stage sits on the same stage and percentage.
+      if (
+        !isNewLine &&
+        state.status === status &&
+        state.stage === stage &&
+        state.progressPct === progressPct &&
+        state.error === nextError
+      ) {
+        return state;
+      }
       return {
+        runId: state.runId,
         status,
         stage,
         progressPct,
-        error: error ?? null,
+        error: nextError,
         log: isNewLine ? [...state.log, message] : state.log,
       };
     }
@@ -78,7 +99,7 @@ export function useRunStream(runId: string | null, onTerminal?: () => void): Run
     if (!runId) return;
 
     const controller = new AbortController();
-    dispatch({ type: "connecting" });
+    dispatch({ type: "connecting", runId });
 
     async function connect(hasRetried: boolean) {
       try {

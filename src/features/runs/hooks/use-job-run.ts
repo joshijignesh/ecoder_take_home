@@ -3,15 +3,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { jobKeys, useJob } from "@/features/jobs/hooks";
-import { fetchRun, useStartRun } from "@/features/runs/hooks/use-runs";
+import { useRun, useStartRun } from "@/features/runs/hooks/use-runs";
 import { useRunStream } from "@/features/runs/hooks/use-run-stream";
-import type { EncodeRun } from "@/types";
 
 /**
  * Orchestrates a job detail screen: resumes watching an in-progress run on mount, starts new runs,
- * and fetches the full EncodeRun (for its `result`/`error`) once a run reaches a terminal stage —
- * the SSE RunEvent only carries stage/progress/message, not the rendition table. Kept out of the
- * page component so `jobs/[id]/page.tsx` stays composition-only.
+ * and loads the full EncodeRun (for its `result`/`error`) once a run reaches a terminal stage. Kept
+ * out of the page component so `jobs/[id]/page.tsx` stays composition-only.
  */
 export function useJobRun(jobId: string) {
   const jobQuery = useJob(jobId);
@@ -20,7 +18,6 @@ export function useJobRun(jobId: string) {
   const queryClient = useQueryClient();
 
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
-  const [finalRun, setFinalRun] = useState<EncodeRun | null>(null);
 
   useEffect(() => {
     if (job?.status === "RUNNING" && job.latestRunId) setActiveRunId(job.latestRunId);
@@ -33,30 +30,33 @@ export function useJobRun(jobId: string) {
 
   const stream = useRunStream(activeRunId, handleTerminal);
 
-  useEffect(() => {
-    const runId = job?.latestRunId;
-    const isTerminal =
-      stream.status === "completed" ||
-      stream.status === "failed" ||
-      job?.status === "COMPLETED" ||
-      job?.status === "FAILED";
-    if (!runId || !isTerminal) return;
+  // While a run is being watched, its outcome comes from the stream. Otherwise (a job that was
+  // already finished when the page loaded) fall back to the job's own status. Reading the stream
+  // first is what stops a freshly started run from briefly showing the previous run's results.
+  //
+  // The `stream.runId === activeRunId` check matters: starting a run swaps `activeRunId` a render
+  // before the stream resets, so for one render the *previous* run's "completed" status sits next to
+  // the *new* run id. Without the guard that render would fetch and permanently cache the new run's
+  // still-empty snapshot as if it were the final result.
+  const runId = activeRunId ?? job?.latestRunId ?? null;
+  const isTerminal = activeRunId
+    ? stream.runId === activeRunId && (stream.status === "completed" || stream.status === "failed")
+    : job?.status === "COMPLETED" || job?.status === "FAILED";
 
-    let cancelled = false;
-    fetchRun(runId).then((run) => {
-      if (!cancelled) setFinalRun(run);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [job?.latestRunId, job?.status, stream.status]);
+  const runQuery = useRun(runId, isTerminal);
 
   const start = useCallback(async () => {
-    setFinalRun(null);
-    const { runId } = await startRunMutation.mutateAsync(jobId);
-    setActiveRunId(runId);
+    const { runId: startedRunId } = await startRunMutation.mutateAsync(jobId);
+    setActiveRunId(startedRunId);
     queryClient.invalidateQueries({ queryKey: jobKeys.detail(jobId) });
   }, [jobId, startRunMutation, queryClient]);
 
-  return { jobQuery, job, stream, finalRun, start, isStarting: startRunMutation.isPending };
+  return {
+    jobQuery,
+    job,
+    stream,
+    finalRun: runQuery.data ?? null,
+    start,
+    isStarting: startRunMutation.isPending,
+  };
 }

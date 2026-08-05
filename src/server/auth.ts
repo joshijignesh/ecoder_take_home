@@ -1,8 +1,10 @@
 import type { User } from "@/types";
 import {
   mintAccessToken,
+  mintDownloadTicket,
   mintRefreshToken,
   verifyAccessToken,
+  verifyDownloadTicket,
   verifyRefreshToken as verifyRefreshTokenValue,
 } from "@/server/tokens";
 
@@ -43,4 +45,21 @@ export function getUserIdFromRequest(req: Request): string | null {
 /** Verify a refresh token and return its subject (userId), or null. */
 export function verifyRefreshToken(token: string): string | null {
   return verifyRefreshTokenValue(token);
+}
+
+/** Mint a short-lived ticket authorizing one artifact download (see `mintDownloadTicket`). */
+export function issueDownloadTicket(userId: string, runId: string, label: string): string {
+  return mintDownloadTicket(userId, runId, label);
+}
+
+/**
+ * Authorizes an artifact download from either a bearer header or a scoped `?ticket=` query param.
+ * The ticket form is what lets the browser stream the file to disk by navigation instead of
+ * buffering it in memory to attach a header.
+ */
+export function getDownloadUserId(req: Request, runId: string, label: string): string | null {
+  const fromHeader = getUserIdFromRequest(req);
+  if (fromHeader) return fromHeader;
+  const ticket = new URL(req.url).searchParams.get("ticket");
+  return ticket ? verifyDownloadTicket(ticket, runId, label) : null;
 }

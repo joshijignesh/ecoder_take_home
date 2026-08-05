@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createServer, type Server } from "node:http";
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -7,12 +7,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import ffmpegStatic from "ffmpeg-static";
+import { stat } from "node:fs/promises";
 import {
   generateAudio,
   generateTranscript,
   getArtifactFile,
   runToCompletion,
+  scaledWidth,
   selectRenditions,
+  sweep,
 } from "@/server/run-engine";
 
 const execFileAsync = promisify(execFile);
@@ -34,6 +37,25 @@ describe("selectRenditions", () => {
 
   it("rounds an odd source height down to an even number (H.264 requires even dimensions)", () => {
     expect(selectRenditions(361)).toEqual([{ label: "360p", height: 360 }]);
+  });
+});
+
+// Mirrors what ffmpeg's `scale=-2:H` produces, so the pipeline can skip an ffprobe spawn per
+// rendition just to read the width back off the file it just wrote.
+describe("scaledWidth", () => {
+  it("preserves the aspect ratio", () => {
+    expect(scaledWidth(1920, 1080, 720)).toBe(1280);
+    expect(scaledWidth(1920, 1080, 480)).toBe(854); // 853.33 -> nearest even
+  });
+
+  it("is a no-op when the target height matches the source", () => {
+    expect(scaledWidth(640, 480, 480)).toBe(640);
+  });
+
+  it("always yields an even width", () => {
+    for (const height of [1080, 720, 480, 360]) {
+      expect(scaledWidth(1442, 1080, height) % 2).toBe(0);
+    }
   });
 });
 
@@ -179,4 +201,25 @@ describe("run pipeline + on-demand artifacts (real ffmpeg + whisper)", () => {
     expect(run.stage).toBe("FAILED");
     expect(run.error).toMatch(/probe failed/i);
   }, 30_000);
+
+  // Runs must not accumulate: a completed run pins its source (up to the 500 MB cap) plus every
+  // rendition it produced, so retention has to be bounded. Declared last because sweeping with a
+  // future clock expires every terminal run in the store, not just this one.
+  it("expires a completed run's artifacts once past the retention TTL", async () => {
+    const run = await runToCompletion("j_int", `${baseUrl}/clip.mp4`);
+    runIds.push(run.id);
+
+    const artifact = getArtifactFile(run.id, "480p");
+    expect(artifact).not.toBeNull();
+    await expect(stat(artifact!.path)).resolves.toBeTruthy();
+
+    sweep(Date.now() + 2 * 60 * 60_000); // two hours on — past the one-hour window
+
+    expect(getArtifactFile(run.id, "480p")).toBeNull();
+    await expect(generateAudio(run.id)).rejects.toThrow(/expired/i);
+    // The scratch dir is removed in the background, so wait for it to actually go.
+    await vi.waitFor(async () => {
+      await expect(stat(artifact!.path)).rejects.toThrow();
+    });
+  }, 60_000);
 });

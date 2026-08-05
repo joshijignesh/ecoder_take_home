@@ -6,14 +6,21 @@ import {
   useContext,
   useEffect,
   useMemo,
-  useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import { useRouter } from "next/navigation";
 import type { User } from "@/types";
 import { AUTH_LOGOUT_EVENT, publicPost } from "@/services/api";
 import { endpoints } from "@/services/endpoints";
-import { clearTokens, getStoredUser, hydrateTokens, setStoredUser, setTokens } from "@/lib/token-store";
+import {
+  clearTokens,
+  getAuthSnapshot,
+  getServerAuthSnapshot,
+  setStoredUser,
+  setTokens,
+  subscribeAuth,
+} from "@/lib/token-store";
 
 interface AuthContextValue {
   user: User | null;
@@ -27,18 +34,16 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const router = useRouter();
-  const [user, setUser] = useState<User | null>(null);
-  const [ready, setReady] = useState(false);
 
-  useEffect(() => {
-    hydrateTokens();
-    setUser(getStoredUser<User>());
-    setReady(true);
-  }, []);
+  // Subscribed to the token store rather than mirrored into local state behind a hydration effect.
+  // The store reads localStorage at module load, so the client's first render already knows whether
+  // there's a session — the app mounts (and starts fetching) a full render pass earlier.
+  const snapshot = useSyncExternalStore(subscribeAuth, getAuthSnapshot, getServerAuthSnapshot);
+  const user = snapshot.user as User | null;
+  const ready = snapshot.ready;
 
   const logout = useCallback(() => {
     clearTokens();
-    setUser(null);
     router.replace("/signin");
   }, [router]);
 
@@ -58,7 +63,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     );
     setTokens({ accessToken: data.accessToken, refreshToken: data.refreshToken });
     setStoredUser(data.user);
-    setUser(data.user);
   }, []);
 
   const value = useMemo<AuthContextValue>(

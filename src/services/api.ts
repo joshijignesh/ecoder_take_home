@@ -110,33 +110,26 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 }
 
 /**
- * Downloads a binary file behind the same bearer-header auth as every other request (with one 401
- * silent-refresh + retry), then saves it via a blob URL. Used for rendition downloads — a plain
- * `<a href download>` can't carry the Authorization header, so we fetch it through the api layer.
+ * Downloads a run artifact by exchanging the bearer token for a short-lived, single-artifact ticket
+ * and then letting the browser fetch the URL itself.
+ *
+ * The obvious implementation — fetch the file through this api layer so the Authorization header
+ * comes along, then save the response via `URL.createObjectURL(await res.blob())` — buffers the
+ * entire artifact in browser memory before writing a byte, which is hundreds of MB for a video
+ * rendition. Handing the browser a pre-authorized URL lets it stream straight to disk (with a real
+ * progress UI, resume, and no heap cost), and the server's `content-disposition` names the file.
  */
-export async function downloadFile(path: string, filename: string): Promise<void> {
-  let res = await fetch(path, buildRequestInit({}));
-  if (res.status === 401) {
-    try {
-      await refreshAccessToken();
-    } catch {
-      clearTokens();
-      if (typeof window !== "undefined") window.dispatchEvent(new Event(AUTH_LOGOUT_EVENT));
-      throw new ApiError(401, "Session expired");
-    }
-    res = await fetch(path, buildRequestInit({}));
-  }
-  if (!res.ok) throw await parseError(res);
+export async function downloadFile(runId: string, label: string): Promise<void> {
+  const { url } = await request<{ url: string }>(endpoints.runDownloadTicket(runId, label), {
+    method: "POST",
+  });
 
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
-  anchor.download = filename;
+  anchor.rel = "noopener";
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  URL.revokeObjectURL(url);
 }
 
 export const api = {

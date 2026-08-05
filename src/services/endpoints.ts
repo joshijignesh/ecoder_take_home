@@ -9,4 +9,6 @@ export const endpoints = {
   runEvents: (id: string) => `/api/runs/${id}/events`,
   runAudio: (id: string) => `/api/runs/${id}/audio`,
   runTranscript: (id: string) => `/api/runs/${id}/transcript`,
+  runDownloadTicket: (id: string, label: string) =>
+    `/api/runs/${id}/download/${encodeURIComponent(label)}/ticket`,
 } as const;
